@@ -44,7 +44,7 @@ public partial class ModelRepository
     {
         var locationStr = guildId != null ? "guild" : (channelId != null ? "channel" : "global");
         _logger.Information("Trying to update autoproxy for {SystemId} in location {location}: {@AutoproxyPatch}", system, locationStr, patch);
-        
+
         var (newGuildId, newChannelId) = await GetCurrentAutoproxyScope(system, guildId, channelId);
 
         return await InsertAutoproxy(system, newGuildId, newChannelId, patch);
@@ -61,7 +61,7 @@ public partial class ModelRepository
     {
         var locationStr = guildId != null ? "guild" : (channelId != null ? "channel" : "global");
         _logger.Information("Removed autoproxy for {SystemId} in location {location}", system, locationStr);
-        
+
         return _db.ExecuteQuery(
             new Query("autoproxy")
                 .Where("system", system)
@@ -76,14 +76,14 @@ public partial class ModelRepository
     /// override is set in the current channel, the channel setting will be used. If an override is set in the current
     /// guild, the guild setting will be used. Otherwise the global setting (if any) will be used.
     /// </summary>
-    public async Task<AutoproxySettings> GetAutoproxySettings(SystemId system, ulong? guildId, ulong? channelId) => 
+    public async Task<AutoproxySettings> GetAutoproxySettings(SystemId system, ulong? guildId, ulong? channelId) =>
         await _db.QueryFirst<AutoproxySettings>(new Query("autoproxy")
             .Where("system", system)
-            .WhereIn("guild_id", new List<ulong> {guildId ?? 0, 0})
-            .WhereIn("channel_id", new List<ulong> {channelId ?? 0, 0})
+            .WhereIn("guild_id", new List<ulong> { guildId ?? 0, 0 })
+            .WhereIn("channel_id", new List<ulong> { channelId ?? 0, 0 })
             .OrderByDesc("guild_id + channel_id")
         );
-    
+
     public async Task<(ulong?, ulong?)> GetCurrentAutoproxyScope(SystemId system, ulong? guildId, ulong? channelId) => await _db.QueryFirst<(ulong, ulong)>(new Query("autoproxy")
         .Where("system", system)
         .Where("guild_id", guildId ?? 0)

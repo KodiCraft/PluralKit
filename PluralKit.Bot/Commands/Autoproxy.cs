@@ -10,7 +10,7 @@ namespace PluralKit.Bot;
 public class Autoproxy
 {
     private readonly IClock _clock;
-    
+
     public Autoproxy(IClock clock)
     {
         _clock = clock;
@@ -21,7 +21,7 @@ public class Autoproxy
         // no need to check account here, it's already done at CommandTree
 
         var settings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, ctx.Guild.Id, ctx.Channel.Id);
-        
+
         // Possible formulations
         // - reset [id] [-c] :: resets, optionally in the target
         // - <mode> [id] [-c] :: sets, optionally in the target, <mode> can also be a member
@@ -109,7 +109,7 @@ public class Autoproxy
             return "set to member";
         return "unknown"; // Maybe ought to be a runtime error
     }
-    
+
     private async Task AutoproxyReset(Context ctx)
     {
         var (guildId, channelId) = await ParseTarget(ctx);
