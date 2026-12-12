@@ -17,6 +17,15 @@ public class AutoproxySettings
     public AutoproxyMode AutoproxyMode { get; }
     public MemberId? AutoproxyMember { get; }
     public Instant? LastLatchTimestamp { get; }
+
+    // Equivalent to the implicit default for now but we're in trouble
+    // if that changes, so making it explicit is reasonable.
+    public AutoproxySettings()
+    {
+        AutoproxyMode = AutoproxyMode.Off;
+        AutoproxyMember = null;
+        LastLatchTimestamp = null;
+    }
 }
 
 public static class AutoproxyExt

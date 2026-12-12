@@ -64,11 +64,13 @@ public class ProxyService
         if (!ShouldProxy(channel, rootChannel, message, ctx, prefix))
             return false;
 
-        var autoproxySettings = await _repo.GetAutoproxySettings(ctx.SystemId.Value, guild.Id, null);
+        var autoproxySettings = await _repo.GetAutoproxySettings(ctx.SystemId.Value, guild.Id, channel.Id);
 
         if (IsDisableAutoproxy(message))
         {
-            await _repo.UpdateAutoproxy(ctx.SystemId.Value, guild.Id, null, new()
+            // Will be disabled at the narrowest active scope, meaning server-wide by default for people not
+            // taking advantage of scoping.
+            await _repo.UpdateAutoproxy(ctx.SystemId.Value, guild.Id, channel.Id, new()
             {
                 AutoproxyMode = AutoproxyMode.Off
             });
@@ -78,7 +80,7 @@ public class ProxyService
         if (autoproxySettings.AutoproxyMode == AutoproxyMode.Latch && IsUnlatch(message))
         {
             // "unlatch"
-            await _repo.UpdateAutoproxy(ctx.SystemId.Value, guild.Id, null, new()
+            await _repo.UpdateAutoproxy(ctx.SystemId.Value, guild.Id, channel.Id, new()
             {
                 AutoproxyMember = null
             });
@@ -565,7 +567,7 @@ public class ProxyService
             _logChannel.LogMessage(sentMessage, triggerMessage, proxyMessage).AsTask();
 
         Task SaveLatchAutoproxy() => autoproxySettings.AutoproxyMode == AutoproxyMode.Latch
-            ? _repo.UpdateAutoproxy(ctx.SystemId.Value, triggerMessage.GuildId, null, new()
+            ? _repo.UpdateAutoproxy(ctx.SystemId.Value, triggerMessage.GuildId, triggerMessage.ChannelId, new()
             {
                 AutoproxyMember = match.Member.Id,
                 LastLatchTimestamp = _clock.GetCurrentInstant(),

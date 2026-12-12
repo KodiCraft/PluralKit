@@ -28,9 +28,6 @@ public class AutoproxyControllerV2: PKControllerBase
         if (ContextFor(system) != LookupContext.ByOwner)
             throw Errors.GenericMissingPermissions;
 
-        if (guild_id == null || channel_id != null)
-            throw Errors.Unimplemented;
-
         var settings = await _repo.GetAutoproxySettings(system.Id, guild_id, channel_id);
         if (settings == null)
             return NotFound();
@@ -93,7 +90,7 @@ public class AutoproxyControllerV2: PKControllerBase
         if (patch.Errors.Count > 0)
             throw new ModelParseError(patch.Errors);
 
-        var res = await _repo.UpdateAutoproxy(system.Id, guildId, channelId, patch);
+        var res = await _repo.InsertAutoproxy(system.Id, guildId, channelId, patch);
         if (!updateMember && oldData.AutoproxyMember != null)
             member = await _repo.GetMember(oldData.AutoproxyMember.Value);
         return Ok(res.ToJson(member?.Hid));

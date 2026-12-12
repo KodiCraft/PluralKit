@@ -10,7 +10,7 @@ namespace PluralKit.Bot;
 public class Autoproxy
 {
     private readonly IClock _clock;
-
+    
     public Autoproxy(IClock clock)
     {
         _clock = clock;
@@ -19,18 +19,21 @@ public class Autoproxy
     public async Task SetAutoproxyMode(Context ctx)
     {
         // no need to check account here, it's already done at CommandTree
-        ctx.CheckGuildContext();
 
-        // for now, just for guild
-        // this also creates settings if there are none present
-        var settings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, ctx.Guild.Id, null);
-
-        if (ctx.Match("off", "stop", "cancel", "no", "disable", "remove"))
-            await AutoproxyOff(ctx, settings);
+        var settings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, ctx.Guild.Id, ctx.Channel.Id);
+        
+        // Possible formulations
+        // - reset [id] [-c] :: resets, optionally in the target
+        // - <mode> [id] [-c] :: sets, optionally in the target, <mode> can also be a member
+        // - [id] [-c] :: gets, optionally in the target
+        if (ctx.Match("reset", "remove", "cancel", "stop"))
+            await AutoproxyReset(ctx);
+        if (ctx.Match("off", "no", "disable")) // Some verbs from here now go to reset instead of off, might not be desirable?
+            await AutoproxyOff(ctx);
         else if (ctx.Match("latch", "last", "proxy", "stick", "sticky", "l"))
-            await AutoproxyLatch(ctx, settings);
+            await AutoproxyLatch(ctx);
         else if (ctx.Match("front", "fronter", "switch", "f"))
-            await AutoproxyFront(ctx, settings);
+            await AutoproxyFront(ctx);
         else if (ctx.Match("member"))
             throw new PKSyntaxError($"Member-mode autoproxy must target a specific member. Use the `{ctx.DefaultPrefix}autoproxy <member>` command, where `member` is the name or ID of a member in your system.");
         else if (await ctx.MatchMember() is PKMember member)
@@ -41,42 +44,170 @@ public class Autoproxy
             throw new PKSyntaxError($"Invalid autoproxy mode {ctx.PopArgument().AsCode()}.");
     }
 
-    private async Task AutoproxyOff(Context ctx, AutoproxySettings settings)
+    /// <summary>
+    /// Reads arguments of the form "[id] [-c]" into a target, falling back on the current target if unspecified.
+    /// For backwards compatibility, unless -c is specified the target is always only a guild.
+    /// </summary>
+    /// <returns>
+    /// Pair of guild_id and channel_id
+    /// </returns>
+    private async Task<(ulong?, ulong?)> ParseTarget(Context ctx)
+    {
+        if (!ctx.HasNext())
+            return (ctx.Guild.Id, null);
+        if (ctx.Match("-c", "--channel"))
+            return (ctx.Guild.Id, ctx.Channel.Id);
+        var maybeGuild = await ctx.MatchGuild();
+        if (maybeGuild != null)
+            return (maybeGuild.Id, null);
+        var maybeChannel = await ctx.MatchChannel();
+        if (maybeChannel != null)
+            return (maybeChannel.GuildId, maybeChannel.Id);
+        // If we got here, this means that the user either made a typo or is
+        // adding unknown trailing arguments. Not sure what the best approach is here.
+        return (null, null);
+    }
+
+    private async Task<string> FormatTarget(ulong? guildId, ulong? channelId, Context ctx)
+    {
+        if (channelId != null)
+        {
+            if (channelId == ctx.Channel.Id)
+            {
+                return "this channel";
+            }
+            else
+            {
+                return "#" + (await ctx.Rest.GetChannel(channelId.Value)).Name.EscapeMarkdown();
+            }
+        }
+
+        if (guildId != null)
+        {
+            return guildId == ctx.Guild.Id ? "this server" : (await ctx.Rest.GetGuild(guildId.Value)).Name.EscapeMarkdown();
+        }
+
+        return "your system";
+    }
+
+    private string FormatTargetForCmd(ulong? guildId, ulong? channelId)
+    {
+        if (channelId != null)
+            return channelId + " -c";
+        return guildId != null ? guildId.ToString() : "global"; // Doesn't actually have meaning, just an explicit marker that would fail to be parsed as a guild
+    }
+
+    private string FormatSettings(AutoproxySettings settings)
     {
         if (settings.AutoproxyMode == AutoproxyMode.Off)
+            return "off";
+        if (settings.AutoproxyMode == AutoproxyMode.Latch)
+            return "set to latch";
+        if (settings.AutoproxyMode == AutoproxyMode.Front)
+            return "set to current fronter";
+        if (settings.AutoproxyMode == AutoproxyMode.Member)
+            return "set to member";
+        return "unknown"; // Maybe ought to be a runtime error
+    }
+    
+    private async Task AutoproxyReset(Context ctx)
+    {
+        var (guildId, channelId) = await ParseTarget(ctx);
+        var affected = await ResetAutoproxy(ctx.System.Id, guildId, channelId, ctx);
+        var newSettings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, guildId, channelId);
+        var (nGuildId, nChannelId) = await ctx.Repository.GetCurrentAutoproxyScope(ctx.System.Id, guildId, channelId);
+        if (affected == 0)
         {
-            await ctx.Reply($"{Emojis.Note} Autoproxy is already off in this server.");
+            await ctx.Reply(
+                $"{Emojis.Note} No autoproxy override set in {await FormatTarget(guildId, channelId, ctx)}. Autoproxy is currently {FormatSettings(newSettings)} in {await FormatTarget(nGuildId, nChannelId, ctx)}"
+                );
         }
         else
         {
-            await UpdateAutoproxy(ctx, AutoproxyMode.Off, null);
-            await ctx.Reply($"{Emojis.Success} Autoproxy turned off in this server.");
+            await ctx.Reply(
+                $"{Emojis.Success} Removed autoproxy override in {await FormatTarget(guildId, channelId, ctx)}. Autoproxy is currently {FormatSettings(newSettings)} in {await FormatTarget(nGuildId, nChannelId, ctx)}"
+                );
         }
     }
 
-    private async Task AutoproxyLatch(Context ctx, AutoproxySettings settings)
+    private async Task AutoproxyOff(Context ctx)
     {
+        var (guildId, channelId) = await ParseTarget(ctx);
+        var settings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, guildId, channelId);
+        var (cGuildId, cChannelId) = await ctx.Repository.GetCurrentAutoproxyScope(ctx.System.Id, ctx.Guild.Id, ctx.Channel.Id);
+        if (settings.AutoproxyMode == AutoproxyMode.Off)
+        {
+            // If there is an override being applied underneath this one right now, we should report it to avoid confusion
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already off in {await FormatTarget(guildId, channelId, ctx)}. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already off in {await FormatTarget(guildId, channelId, ctx)}.");
+        }
+        else
+        {
+            await SetAutoproxy(ctx, guildId, channelId, AutoproxyMode.Off, null);
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy turned off in {await FormatTarget(guildId, channelId, ctx)}. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy turned off in {await FormatTarget(guildId, channelId, ctx)}.");
+        }
+    }
+
+    private async Task AutoproxyLatch(Context ctx)
+    {
+        var (guildId, channelId) = await ParseTarget(ctx);
+        var settings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, guildId, channelId);
+        var (cGuildId, cChannelId) = await ctx.Repository.GetCurrentAutoproxyScope(ctx.System.Id, ctx.Guild.Id, ctx.Channel.Id);
         if (settings.AutoproxyMode == AutoproxyMode.Latch)
         {
-            await ctx.Reply($"{Emojis.Note} Autoproxy is already set to latch mode in this server. If you want to disable autoproxying, use `{ctx.DefaultPrefix}autoproxy off`.");
+            // If there is an override being applied underneath this one right now, we should report it to avoid confusion
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already set to latch in {await FormatTarget(guildId, channelId, ctx)}. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}, use `{ctx.DefaultPrefix}autoproxy reset {FormatTargetForCmd(cGuildId, cChannelId)}` to remove override.");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already set to latch in {await FormatTarget(guildId, channelId, ctx)}. Use `{ctx.DefaultPrefix}autoproxy reset {FormatTargetForCmd(guildId, channelId)}` to remove override");
         }
         else
         {
-            await UpdateAutoproxy(ctx, AutoproxyMode.Latch, null);
-            await ctx.Reply($"{Emojis.Success} Autoproxy set to latch mode in this server. Messages will now be autoproxied using the *last-proxied member* in this server.");
+            await SetAutoproxy(ctx, guildId, channelId, AutoproxyMode.Latch, null);
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy set to latch mode in {await FormatTarget(guildId, channelId, ctx)}. Messages will now be autoproxied using the *last-proxied member*. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy set to latch mode in {await FormatTarget(guildId, channelId, ctx)}. Messages will now be autoproxied using the *last-proxied member*.");
         }
     }
 
-    private async Task AutoproxyFront(Context ctx, AutoproxySettings settings)
+    private async Task AutoproxyFront(Context ctx)
     {
+        var (guildId, channelId) = await ParseTarget(ctx);
+        var settings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, guildId, channelId);
+        var (cGuildId, cChannelId) = await ctx.Repository.GetCurrentAutoproxyScope(ctx.System.Id, ctx.Guild.Id, ctx.Channel.Id);
         if (settings.AutoproxyMode == AutoproxyMode.Front)
         {
-            await ctx.Reply($"{Emojis.Note} Autoproxy is already set to front mode in this server. If you want to disable autoproxying, use `{ctx.DefaultPrefix}autoproxy off`.");
+            // If there is an override being applied underneath this one right now, we should report it to avoid confusion
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already set to front in {await FormatTarget(guildId, channelId, ctx)}. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}, use `{ctx.DefaultPrefix}autoproxy reset {FormatTargetForCmd(cGuildId, cChannelId)}` to remove override.");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already set to front in {await FormatTarget(guildId, channelId, ctx)}. Use `{ctx.DefaultPrefix}autoproxy reset {FormatTargetForCmd(guildId, channelId)}` to remove override.");
         }
         else
         {
-            await UpdateAutoproxy(ctx, AutoproxyMode.Front, null);
-            await ctx.Reply($"{Emojis.Success} Autoproxy set to front mode in this server. Messages will now be autoproxied using the *current first fronter*, if any.");
+            await SetAutoproxy(ctx, guildId, channelId, AutoproxyMode.Front, null);
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy set to front mode in {await FormatTarget(guildId, channelId, ctx)}. Messages will now be autoproxied using the *current first fronter* if any. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy set to front mode in {await FormatTarget(guildId, channelId, ctx)}. Messages will now be autoproxied using the *current first fronter* if any.");
         }
     }
 
@@ -84,10 +215,29 @@ public class Autoproxy
     {
         ctx.CheckOwnMember(member);
 
-        // todo: why does this not throw an error if the member is already set
-
-        await UpdateAutoproxy(ctx, AutoproxyMode.Member, member.Id);
-        await ctx.Reply($"{Emojis.Success} Autoproxy set to **{member.NameFor(ctx)}** in this server.");
+        var (guildId, channelId) = await ParseTarget(ctx);
+        var settings = await ctx.Repository.GetAutoproxySettings(ctx.System.Id, guildId, channelId);
+        var (cGuildId, cChannelId) = await ctx.Repository.GetCurrentAutoproxyScope(ctx.System.Id, ctx.Guild.Id, ctx.Channel.Id);
+        if (settings.AutoproxyMode == AutoproxyMode.Member && settings.AutoproxyMember == member.Id)
+        {
+            // If there is an override being applied underneath this one right now, we should report it to avoid confusion
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already set to **{member.NameFor(ctx)}** in {await FormatTarget(guildId, channelId, ctx)}. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}, use `{ctx.DefaultPrefix}autoproxy reset {FormatTargetForCmd(cGuildId, cChannelId)}` to remove override.");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Note} Autoproxy is already set to **{member.NameFor(ctx)}** in {await FormatTarget(guildId, channelId, ctx)}. Use `{ctx.DefaultPrefix}autoproxy reset {FormatTargetForCmd(guildId, channelId)}` to remove override.");
+        }
+        else
+        {
+            await SetAutoproxy(ctx, guildId, channelId, AutoproxyMode.Member, member.Id);
+            if ((guildId == null && cGuildId != null) || (cGuildId == null && cChannelId != null))
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy set to **{member.NameFor(ctx)}** mode in {await FormatTarget(guildId, channelId, ctx)}. Messages will now be autoproxied using the *current first fronter* if any. Autoproxy is currently {FormatSettings(settings)} in {await FormatTarget(cGuildId, cChannelId, ctx)}");
+            else
+                await ctx.Reply(
+                    $"{Emojis.Success} Autoproxy set to **{member.NameFor(ctx)}** mode in {await FormatTarget(guildId, channelId, ctx)}. Messages will now be autoproxied using the *current first fronter* if any.");
+        }
     }
 
     private async Task<Embed> CreateAutoproxyStatusEmbed(Context ctx, AutoproxySettings settings)
@@ -164,9 +314,14 @@ public class Autoproxy
         return eb.Build();
     }
 
-    private async Task UpdateAutoproxy(Context ctx, AutoproxyMode autoproxyMode, MemberId? autoproxyMember)
+    private async Task SetAutoproxy(Context ctx, ulong? guildId, ulong? channelId, AutoproxyMode autoproxyMode, MemberId? autoproxyMember)
     {
         var patch = new AutoproxyPatch { AutoproxyMode = autoproxyMode, AutoproxyMember = autoproxyMember };
-        await ctx.Repository.UpdateAutoproxy(ctx.System.Id, ctx.Guild.Id, null, patch);
+        await ctx.Repository.InsertAutoproxy(ctx.System.Id, guildId, channelId, patch);
+    }
+
+    private async Task<int> ResetAutoproxy(SystemId system, ulong? guildId, ulong? channelId, Context ctx)
+    {
+        return await ctx.Repository.RemoveAutoproxy(system, guildId, channelId);
     }
 }
